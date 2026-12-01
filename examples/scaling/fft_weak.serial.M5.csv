@@ -1,0 +1,4 @@
+threads,log2N,ms,bitrev_ms,stages_ms,butterflies,stage_ns_per_butterfly,E_weak_time,E_weak_work,parseval_err
+1,20,14.93,3.60,11.33,10485760,1.081,1.000,1.000,2.1e-15
+2,21,18.90,6.86,12.04,22020096,0.547,0.790,0.830,1.9e-13
+4,22,33.58,13.41,20.17,46137344,0.437,0.445,0.489,1.1e-12

@@ -2,7 +2,7 @@
 // output C, or partition the inputs A and B along k and merge the partial
 // products.
 //
-//   ./mm_mt <n> <threads> <variant>...     n is 1024 or 2048
+//   ./mm_mt <n> <threads> <variant>...     n is 1024, 2048 or 4096
 //
 // Variants:
 //   c_rows        thread t owns a band of n/p rows of C. Every thread reads
@@ -243,11 +243,12 @@ static int run(unsigned p, int argc, char** argv) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 4) { fprintf(stderr, "usage: %s <1024|2048> <threads> <variant>...\n", argv[0]); return 1; }
+    if (argc < 4) { fprintf(stderr, "usage: %s <1024|2048|4096> <threads> <variant>...\n", argv[0]); return 1; }
     int n = atoi(argv[1]);
     unsigned p = (unsigned)atoi(argv[2]);
     if (n == 1024) return run<1024>(p, argc, argv);
     if (n == 2048) return run<2048>(p, argc, argv);
-    fprintf(stderr, "n must be 1024 or 2048\n");
+    if (n == 4096) return run<4096>(p, argc, argv);
+    fprintf(stderr, "n must be 1024, 2048 or 4096\n");
     return 1;
 }
