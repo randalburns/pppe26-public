@@ -1,0 +1,438 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FFT Butterfly Stepper</title>
+<style>
+/* Layout: one step control drives a left-to-right diagram (input, bit-reversed, one column per stage) with the code beside it. Amber = this step, teal = done. */
+:root {
+  --bg: #f4f6f6;
+  --surface: #ffffff;
+  --fg: #16201f;
+  --muted: #586664;
+  --rule: #d6dedd;
+  --cell: #e6ebea;
+  --load: #2d5bb8;
+  --store: #b3402e;
+  --reg: #0f7b6c;
+  --sum: #b06a12;
+  --hl: #fff3d6;
+  --font-display: "Instrument Sans", "Helvetica Neue", Arial, sans-serif;
+  --font-body: "Instrument Sans", "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0f1514; --surface: #161e1d; --fg: #e2ebea; --muted: #97a7a4; --rule: #27322f; --cell: #222c2a;
+    --load: #7fa4f0; --store: #ef8573; --reg: #4fc2ae; --sum: #e2a551; --hl: #3a3016;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0f1514; --surface: #161e1d; --fg: #e2ebea; --muted: #97a7a4; --rule: #27322f; --cell: #222c2a;
+  --load: #7fa4f0; --store: #ef8573; --reg: #4fc2ae; --sum: #e2a551; --hl: #3a3016;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body {
+  background: var(--bg); color: var(--fg);
+  font: 16px/1.6 var(--font-body);
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 40px 64px;
+}
+body::before { content: ""; position: fixed; inset: 0 0 auto; height: env(safe-area-inset-top, 0px); z-index: 10; background: var(--bg); }
+main { max-width: 1040px; margin: 0 auto; display: grid; gap: 36px; }
+.prose { max-width: 66ch; display: grid; gap: 12px; }
+h1, h2, h3 { font-family: var(--font-display); text-wrap: balance; line-height: 1.15; margin: 0; }
+h1 { font-size: clamp(2rem, 5vw, 2.8rem); font-weight: 700; letter-spacing: -0.01em; }
+h2 { font-size: 1.45rem; font-weight: 600; }
+p { margin: 0; }
+section { display: grid; gap: 16px; }
+.eyebrow { font: 600 0.75rem/1 var(--font-mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.lede { font-size: 1.15rem; color: var(--muted); max-width: 62ch; }
+code, .mono { font-family: var(--font-mono); font-size: 0.86em; }
+.label { font: 600 0.72rem/1.2 var(--font-mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+
+/* step control */
+.controls {
+  position: sticky; top: env(safe-area-inset-top, 0px); z-index: 5;
+  background: var(--bg); border-bottom: 1px solid var(--rule);
+  padding-block: 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px;
+}
+.controls button, .controls select, .pick select {
+  font: 600 0.9rem var(--font-body); color: var(--fg); background: var(--surface);
+  border: 1px solid var(--rule); border-radius: 6px; padding: 6px 14px; cursor: pointer;
+}
+.controls select, .pick select { padding: 6px 8px; }
+.controls button:hover { border-color: var(--muted); }
+.controls button:focus-visible, .controls input:focus-visible, select:focus-visible { outline: 2px solid var(--load); outline-offset: 2px; }
+.controls button.primary { background: var(--fg); color: var(--bg); border-color: var(--fg); }
+.controls input[type=range] { flex: 1 1 160px; min-width: 120px; accent-color: var(--reg); }
+.controls label, .pick label { font-size: 0.9rem; color: var(--muted); display: inline-flex; align-items: center; gap: 6px; }
+.where { font: 600 0.85rem var(--font-mono); font-variant-numeric: tabular-nums; color: var(--muted); }
+
+.stage { display: grid; grid-template-columns: minmax(0, 1fr) 330px; gap: 20px; align-items: start; }
+.panel { background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; padding: 16px; display: grid; gap: 14px; min-width: 0; }
+.scroll { overflow-x: auto; }
+@media (max-width: 900px) { .stage { grid-template-columns: minmax(0, 1fr); } }
+
+pre.code { margin: 0; font: 400 0.74rem/1.75 var(--font-mono); overflow-x: auto; border: 1px solid var(--rule); border-radius: 6px; padding: 8px 0; }
+pre.code span.ln { display: block; padding: 0 10px; white-space: pre; border-left: 3px solid transparent; color: var(--muted); }
+pre.code span.ln.on { background: var(--hl); border-left-color: var(--sum); color: var(--fg); }
+
+.now { display: grid; gap: 6px; min-height: 9.5em; align-content: start; }
+.now .what { font-weight: 600; }
+.now .calc { font: 400 0.8rem/1.7 var(--font-mono); font-variant-numeric: tabular-nums; overflow-x: auto; white-space: pre; margin: 0; }
+.counts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.counts div { display: grid; gap: 2px; }
+.counts b { font: 600 1.15rem var(--font-mono); font-variant-numeric: tabular-nums; }
+
+/* diagram */
+svg { display: block; height: auto; }
+svg text { font-family: var(--font-mono); fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+svg text.head { fill: var(--fg); font-weight: 600; font-size: 12px; }
+svg text.val { fill: var(--fg); }
+.blk { fill: none; stroke: var(--rule); stroke-width: 1.5; }
+.c { fill: var(--cell); }
+.c.full { fill: var(--surface); stroke: var(--reg); stroke-width: 1.2; }
+.c.cur { fill: var(--hl); stroke: var(--sum); stroke-width: 2; }
+.c.src { stroke: var(--sum); stroke-width: 2; }
+.w { stroke: var(--muted); stroke-width: 1; opacity: 0.22; fill: none; }
+.w.done { stroke: var(--reg); opacity: 0.55; stroke-width: 1.3; }
+.w.cur { stroke: var(--sum); opacity: 1; stroke-width: 2.4; }
+
+/* threads */
+.pick { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; }
+.trow { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 4px 14px; align-items: center; }
+.trow .tl { font: 600 0.8rem/1.3 var(--font-mono); }
+.trow .tl small { display: block; font-weight: 400; color: var(--muted); }
+.tcells { display: grid; gap: 2px; min-width: 0; }
+.tc { font: 600 0.68rem/1 var(--font-mono); text-align: center; padding: 7px 0; border-radius: 3px; background: var(--cell); color: var(--muted); border-bottom: 3px solid transparent; }
+.tc.t0 { border-bottom-color: var(--load); color: var(--load); }
+.tc.t1 { border-bottom-color: var(--store); color: var(--store); }
+.tc.t2 { border-bottom-color: var(--reg); color: var(--reg); }
+.tc.t3 { border-bottom-color: var(--sum); color: var(--sum); }
+.tc.gap { margin-left: 5px; }
+.threads { display: grid; gap: 10px; }
+@media (max-width: 640px) { .trow { grid-template-columns: minmax(0, 1fr); } }
+
+.facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 28px; }
+.facts div { display: grid; gap: 4px; border-top: 2px solid var(--rule); padding-top: 10px; align-content: start; }
+.facts b { font-family: var(--font-display); }
+.facts span { color: var(--muted); font-size: 0.95rem; }
+@media (max-width: 640px) { .facts { grid-template-columns: minmax(0, 1fr); } }
+@media (prefers-reduced-motion: no-preference) { .w, .c { transition: opacity .15s, stroke .15s, fill .15s; } }
+</style>
+
+</head>
+<body>
+<main>
+  <header class="prose">
+    <div class="eyebrow">Lecture 19 · Weak scaling · fft_weak.c</div>
+    <h1>Bit reversal and butterflies</h1>
+    <p class="lede">A radix-2 FFT is two steps: reorder the input, then run log<sub>2</sub> N stages of butterflies. Step through both on a small array and watch which elements each operation touches.</p>
+  </header>
+
+  <section>
+    <div class="controls">
+      <button id="reset" type="button">Reset</button>
+      <button id="back" type="button">Back</button>
+      <button id="step" type="button" class="primary">Step</button>
+      <button id="play" type="button">Play</button>
+      <input id="pos" type="range" min="0" max="20" value="0" aria-label="Step">
+      <span class="where" id="where">step 0 of 20</span>
+      <label for="size">N <select id="size"><option value="8">8</option><option value="16">16</option></select></label>
+      <label for="input">input <select id="input"><option value="cos1">cosine, 1 cycle</option><option value="cos2">cosine, 2 cycles</option><option value="impulse">impulse at 1</option><option value="ramp">ramp</option></select></label>
+    </div>
+
+    <div class="stage">
+      <div class="panel">
+        <div class="scroll"><svg id="dia" role="img" aria-label="FFT diagram: input, bit-reversed order, and one column per stage"></svg></div>
+      </div>
+      <div class="panel">
+        <div class="now" aria-live="polite">
+          <div class="label" id="phase">Start</div>
+          <div class="what" id="what"></div>
+          <pre class="calc" id="calc"></pre>
+        </div>
+        <div class="counts">
+          <div><span class="label">moves</span><b id="cMoves">0</b></div>
+          <div><span class="label">butterflies</span><b id="cBf">0</b></div>
+          <div><span class="label">passes</span><b id="cPass">0</b></div>
+        </div>
+        <pre class="code" id="code"></pre>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="prose">
+      <h2>The same loops on several threads</h2>
+      <p>Each cell is one array element, marked with the thread that writes it. Early stages have many small blocks, so each thread takes whole blocks. Once there are fewer blocks than threads, the program splits the butterflies inside a block instead.</p>
+    </div>
+    <div class="pick">
+      <label for="threads">threads <select id="threads"><option value="1">1</option><option value="2">2</option><option value="4" selected>4</option></select></label>
+      <span class="where" id="tnote"></span>
+    </div>
+    <div class="panel threads" id="tgrid"></div>
+  </section>
+
+  <section>
+    <h2>What the lecture measures</h2>
+    <div class="facts">
+      <div><b>Every column is a pass over the whole array</b><span>A stage reads and writes all N elements. The lecture's runs use N from 2<sup>20</sup> to 2<sup>25</sup>: 20 to 25 passes over 16 MB to 512 MB.</span></div>
+      <div><b>The work is (N/2) log<sub>2</sub> N butterflies</b><span id="fwork"></span></div>
+      <div><b>Partners move apart</b><span>In stage <code>len</code> a butterfly pairs elements <code>len/2</code> apart. The distance doubles every stage. At N = 2<sup>22</sup> the last stage pairs elements 32 MB apart.</span></div>
+      <div><b>Bit reversal scatters</b><span>It makes at most N moves, one pass, but the crossing lines show where they go: element <code>i</code> trades places with the element at its bits reversed, anywhere in the array.</span></div>
+    </div>
+  </section>
+</main>
+
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var NS = "http://www.w3.org/2000/svg";
+  var N, bits, T, steps, cols, fillAt, wires, cellEls, timer = null, t = 0;
+
+  function rev(i, b) { var r = 0; for (var k = 0; k < b; k++) { r = (r << 1) | ((i >> k) & 1); } return r; }
+  function bin(i, b) { var s = i.toString(2); while (s.length < b) s = "0" + s; return s; }
+  function add(a, b) { return [a[0] + b[0], a[1] + b[1]]; }
+  function sub(a, b) { return [a[0] - b[0], a[1] - b[1]]; }
+  function mul(a, b) { return [a[0] * b[0] - a[1] * b[1], a[0] * b[1] + a[1] * b[0]]; }
+  function fmt(z) {
+    var d = (Math.abs(z[0]) >= 9.995 || Math.abs(z[1]) >= 9.995) ? 1 : 2;
+    var re = Math.abs(z[0]) < 0.005 ? 0 : z[0], im = Math.abs(z[1]) < 0.005 ? 0 : z[1];
+    if (im === 0) return re.toFixed(d).replace("-", "−");
+    if (re === 0) return (im.toFixed(d) + "i").replace("-", "−");
+    return (re.toFixed(d) + (im < 0 ? "-" : "+") + Math.abs(im).toFixed(d) + "i").replace(/-/g, "−");
+  }
+  function input(kind) {
+    var x = [];
+    for (var k = 0; k < N; k++) {
+      var v = kind === "cos1" ? Math.cos(2 * Math.PI * k / N)
+            : kind === "cos2" ? Math.cos(4 * Math.PI * k / N)
+            : kind === "impulse" ? (k === 1 ? 1 : 0) : k;
+      x.push([v, 0]);
+    }
+    return x;
+  }
+
+  // Run the program once and record, for every step, what it did.
+  function build() {
+    N = +$("size").value; bits = Math.round(Math.log2(N));
+    var x = input($("input").value), i, j, s;
+    cols = [x.slice()]; fillAt = [x.map(function () { return 0; })];
+    steps = [{ kind: "start" }];
+    wires = [];
+    // bit reversal
+    var r = x.slice(), f1 = [];
+    for (i = 0; i < N; i++) {
+      j = rev(i, bits);
+      var st = { kind: "rev", i: i, j: j, n: steps.length };
+      if (i < j) { var tmp = r[i]; r[i] = r[j]; r[j] = tmp; }
+      steps.push(st);
+    }
+    for (i = 0; i < N; i++) {
+      f1[i] = 1 + Math.min(i, rev(i, bits));
+      wires.push({ c: 0, a: i, b: rev(i, bits), at: f1[i] });
+    }
+    cols.push(r.slice()); fillAt.push(f1);
+    // stages
+    var cur = r.slice();
+    for (s = 0; s < bits; s++) {
+      var len = 2 << s, half = len / 2, nxt = cur.slice(), f = [];
+      for (i = 0; i < N; i += len) for (j = 0; j < half; j++) {
+        var a = i + j, b = a + half, ang = -Math.PI * j / half;
+        var w = [Math.cos(ang), Math.sin(ang)], u = cur[a], v = mul(w, cur[b]);
+        nxt[a] = add(u, v); nxt[b] = sub(u, v);
+        var n = steps.length;
+        f[a] = n; f[b] = n;
+        steps.push({ kind: "bf", s: s, len: len, half: half, i: i, j: j, a: a, b: b, w: w, xa: cur[a], xb: cur[b], u: u, v: v, ra: nxt[a], rb: nxt[b] });
+        wires.push({ c: 1 + s, a: a, b: a, at: n }, { c: 1 + s, a: a, b: b, at: n }, { c: 1 + s, a: b, b: a, at: n }, { c: 1 + s, a: b, b: b, at: n });
+      }
+      cols.push(nxt.slice()); fillAt.push(f); cur = nxt;
+    }
+    steps.push({ kind: "done" });
+    for (i = 0; i < N; i++) fillAt[fillAt.length - 1][i] = Math.min(fillAt[fillAt.length - 1][i], steps.length - 2);
+    $("pos").max = steps.length - 1;
+    draw(); drawThreads(); facts();
+    go(Math.min(t, steps.length - 1));
+  }
+
+  var CW = 80, CH = 22, PITCH = 27, GAP = 56, LEFT = 46, TOP = 44;
+  function cx(c) { return LEFT + c * (CW + GAP); }
+  function cy(r) { return TOP + r * PITCH; }
+  function el(tag, attrs, text) {
+    var e = document.createElementNS(NS, tag);
+    for (var k in attrs) e.setAttribute(k, attrs[k]);
+    if (text != null) e.textContent = text;
+    return e;
+  }
+  function draw() {
+    var svg = $("dia"), nc = bits + 2, W = cx(nc - 1) + CW + 8, H = cy(N) + 6;
+    svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+    svg.style.width = "100%"; svg.style.minWidth = "560px"; svg.style.maxWidth = W + "px";
+    while (svg.firstChild) svg.removeChild(svg.firstChild);
+    var c, r;
+    for (r = 0; r < N; r++) svg.appendChild(el("text", { x: LEFT - 6, y: cy(r) + 15, "text-anchor": "end" }, bin(r, bits)));
+    for (c = 0; c < nc; c++) {
+      var head = c === 0 ? "input" : c === 1 ? "bit-reversed" : "len = " + (1 << (c - 1));
+      var sub = c === 0 ? "x[i]" : c === 1 ? "x[rev(i)]" : (N >> (c - 1)) + (N >> (c - 1) === 1 ? " block" : " blocks") + " of " + (1 << (c - 1));
+      svg.appendChild(el("text", { x: cx(c) + CW / 2, y: 14, "text-anchor": "middle", "class": "head" }, head));
+      svg.appendChild(el("text", { x: cx(c) + CW / 2, y: 30, "text-anchor": "middle" }, sub));
+      if (c >= 2) { var len = 1 << (c - 1); for (r = 0; r < N; r += len) svg.appendChild(el("rect", { x: cx(c) - 4, y: cy(r) - 3, width: CW + 8, height: len * PITCH - PITCH + CH + 6, rx: 5, "class": "blk" })); }
+    }
+    wires.forEach(function (w) {
+      w.el = el("line", { x1: cx(w.c) + CW, y1: cy(w.a) + CH / 2, x2: cx(w.c + 1), y2: cy(w.b) + CH / 2, "class": "w" });
+      svg.appendChild(w.el);
+    });
+    cellEls = [];
+    for (c = 0; c < nc; c++) {
+      cellEls.push([]);
+      for (r = 0; r < N; r++) {
+        var box = el("rect", { x: cx(c), y: cy(r), width: CW, height: CH, rx: 3, "class": "c" });
+        var txt = el("text", { x: cx(c) + CW / 2, y: cy(r) + 15, "text-anchor": "middle", "class": "val" }, "");
+        svg.appendChild(box); svg.appendChild(txt);
+        cellEls[c].push({ box: box, txt: txt });
+      }
+    }
+  }
+
+  var CODE = [
+    "// step 1: bit reversal",
+    "for (long i = 0; i < n; i++) {",
+    "    long j = rev(i, bits);",
+    "    if (i < j) swap(x[i], x[j]);",
+    "}",
+    "// step 2: log2(n) stages",
+    "for (long len = 2; len <= n; len <<= 1) {",
+    "    long half = len / 2;",
+    "    for (long i = 0; i < n; i += len)",
+    "        for (long j = 0; j < half; j++) {",
+    "            cplx u = x[i+j],",
+    "                 v = w[half+j] * x[i+j+half];",
+    "            x[i+j]      = u + v;",
+    "            x[i+j+half] = u - v;",
+    "        }",
+    "}"
+  ];
+  function code(on) {
+    var pre = $("code"); pre.textContent = "";
+    CODE.forEach(function (line, k) {
+      var s = document.createElement("span");
+      s.className = "ln" + (on.indexOf(k) >= 0 ? " on" : ""); s.textContent = line;
+      pre.appendChild(s);
+    });
+  }
+
+  function go(n) {
+    t = Math.max(0, Math.min(steps.length - 1, n));
+    var st = steps[t], c, r;
+    $("pos").value = t; $("where").textContent = "step " + t + " of " + (steps.length - 1);
+    wires.forEach(function (w) { w.el.setAttribute("class", "w" + (w.at === t ? " cur" : w.at < t ? " done" : "")); });
+    for (c = 0; c < cellEls.length; c++) for (r = 0; r < N; r++) {
+      var full = fillAt[c][r] <= t, cls = "c" + (full ? " full" : "");
+      if (st.kind === "rev" && c === 1 && (r === st.i || r === st.j) && full) cls = "c cur";
+      if (st.kind === "rev" && c === 0 && (r === st.i || r === st.j)) cls = "c full src";
+      if (st.kind === "bf" && c === st.s + 2 && (r === st.a || r === st.b)) cls = "c cur";
+      if (st.kind === "bf" && c === st.s + 1 && (r === st.a || r === st.b)) cls = "c full src";
+      cellEls[c][r].box.setAttribute("class", cls);
+      cellEls[c][r].txt.textContent = full ? fmt(cols[c][r]) : "";
+    }
+    var moves = 0, bf = 0;
+    for (var k = 1; k <= t; k++) { if (steps[k].kind === "rev" && steps[k].i < steps[k].j) moves += 2; if (steps[k].kind === "bf") bf++; }
+    var passes = t === 0 ? 0 : st.kind === "rev" ? 1 : st.kind === "bf" ? 2 + st.s : 1 + bits;
+    $("cMoves").textContent = moves; $("cBf").textContent = bf + " / " + (N / 2 * bits); $("cPass").textContent = passes + " / " + (1 + bits);
+    if (st.kind === "start") {
+      $("phase").textContent = "Start"; code([]);
+      $("what").textContent = "The input is " + N + " points. Press Step.";
+      $("calc").textContent = "";
+    } else if (st.kind === "rev") {
+      $("phase").textContent = "Step 1 · bit reversal"; code([2, 3]);
+      var head = "i = " + st.i + " = " + bin(st.i, bits) + "\nj = " + bin(st.j, bits) + " = " + st.j + "\n";
+      if (st.i < st.j) { $("what").textContent = "Swap x[" + st.i + "] and x[" + st.j + "]."; $("calc").textContent = head + "i < j: swap"; }
+      else if (st.i === st.j) { $("what").textContent = "x[" + st.i + "] stays where it is."; $("calc").textContent = head + "i = j: the bits read the same both ways"; }
+      else { $("what").textContent = "Nothing to do for i = " + st.i + "."; $("calc").textContent = head + "i > j: iteration " + st.j + " already made this swap"; }
+    } else if (st.kind === "bf") {
+      $("phase").textContent = "Step 2 · stage " + (st.s + 1) + " of " + bits + " · len = " + st.len; code([10, 11, 12, 13]);
+      $("what").textContent = "Butterfly on x[" + st.a + "] and x[" + st.b + "], " + st.half + " apart.";
+      $("calc").textContent =
+        "block i = " + st.i + ", j = " + st.j + "\n" +
+        "u = x[" + st.a + "] = " + fmt(st.u) + "\n" +
+        "v = w[" + (st.half + st.j) + "]·x[" + st.b + "] = (" + fmt(st.w) + ")(" + fmt(st.xb) + ") = " + fmt(st.v) + "\n" +
+        "x[" + st.a + "] = u + v = " + fmt(st.ra) + "\n" +
+        "x[" + st.b + "] = u − v = " + fmt(st.rb);
+    } else {
+      $("phase").textContent = "Done"; code([]);
+      var out = cols[cols.length - 1], nz = [];
+      out.forEach(function (z, k2) { if (Math.hypot(z[0], z[1]) > 0.01) nz.push(k2); });
+      $("what").textContent = "The last column is the transform.";
+      $("calc").textContent = nz.length <= 2
+        ? "Only X[" + nz.join("] and X[") + "] " + (nz.length === 1 ? "is" : "are") + " nonzero:\nthe input holds one frequency."
+        : nz.length + " of " + N + " outputs are nonzero.";
+    }
+    $("step").disabled = t === steps.length - 1; $("back").disabled = t === 0;
+    if (t === steps.length - 1) stop();
+  }
+  function stop() { if (timer) { clearInterval(timer); timer = null; } $("play").textContent = "Play"; }
+
+  // Which thread writes each element, following fft_weak.c with a static schedule.
+  function drawThreads() {
+    T = +$("threads").value;
+    var g = $("tgrid"); g.textContent = "";
+    function row(title, note, owner, group) {
+      var d = document.createElement("div"); d.className = "trow";
+      var l = document.createElement("div"); l.className = "tl"; l.textContent = title;
+      var sm = document.createElement("small"); sm.textContent = note; l.appendChild(sm);
+      var cells = document.createElement("div"); cells.className = "tcells"; cells.style.gridTemplateColumns = "repeat(" + N + ", minmax(0, 1fr))";
+      for (var p = 0; p < N; p++) {
+        var c = document.createElement("div"), o = owner(p);
+        c.className = "tc" + (o == null ? "" : " t" + o) + (group && p % group === 0 && p > 0 ? " gap" : "");
+        c.textContent = o == null ? "·" : (N > 8 ? o : "T" + o);
+        c.title = "x[" + p + "]" + (o == null ? ": not moved" : ": thread " + o);
+        cells.appendChild(c);
+      }
+      d.appendChild(l); d.appendChild(cells); g.appendChild(d);
+    }
+    var swaps = []; for (var k = 0; k < T; k++) swaps.push(0);
+    for (var i = 0; i < N; i++) if (i < rev(i, bits)) swaps[Math.floor(i * T / N)]++;
+    row("bit reversal", "split by i", function (p) { var q = rev(p, bits); return p === q ? null : Math.floor(Math.min(p, q) * T / N); }, 0);
+    for (var s = 0; s < bits; s++) (function (len) {
+      var half = len / 2, nb = N / len;
+      if (nb >= T) row("len = " + len, nb + (nb === 1 ? " block" : " blocks") + " of " + len + ": each thread takes whole blocks", function (p) { return Math.floor(Math.floor(p / len) * T / nb); }, len);
+      else row("len = " + len, nb + (nb === 1 ? " block" : " blocks") + " of " + len + ": the " + half + " butterflies in a block are split among the threads" + (half < T ? ", so " + (T - half) + " threads get none" : ""), function (p) { var j = p % half; return half >= T ? Math.floor(j * T / half) : j; }, len);
+    })(2 << s);
+    $("tnote").textContent = T === 1 ? "one thread writes everything" : "swaps per thread in bit reversal: " + swaps.join(", ");
+  }
+  function facts() {
+    $("fwork").textContent = "Here N = " + N + ": " + (N / 2) + " butterflies in each of " + bits + " stages, " + (N / 2 * bits) +
+      " in all. Doubling N doubles the butterflies per stage and adds a stage, so the work per element grows.";
+  }
+
+  $("step").onclick = function () { stop(); go(t + 1); };
+  $("back").onclick = function () { stop(); go(t - 1); };
+  $("reset").onclick = function () { stop(); go(0); };
+  $("pos").oninput = function () { stop(); go(+this.value); };
+  $("play").onclick = function () {
+    if (timer) { stop(); return; }
+    if (t === steps.length - 1) go(0);
+    $("play").textContent = "Pause";
+    timer = setInterval(function () { go(t + 1); }, 700);
+  };
+  $("size").onchange = function () { stop(); t = 0; build(); };
+  $("input").onchange = function () { stop(); build(); };
+  $("threads").onchange = drawThreads;
+  document.addEventListener("keydown", function (e) {
+    if (e.target.tagName === "SELECT" || e.target.tagName === "INPUT") return;
+    if (e.key === "ArrowRight") { stop(); go(t + 1); } else if (e.key === "ArrowLeft") { stop(); go(t - 1); }
+  });
+
+  t = 13;   // open part-way through, so the first view shows both steps at work
+  build();
+})();
+</script>
+</body>
+</html>
